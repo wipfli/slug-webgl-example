@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<!--
+  Slug Algorithm – WebGL Reference Implementation
+  ================================================
+  Renders the character "A" from a loaded TTF font using the Slug algorithm.
+
+  Algorithm by Eric Lengyel (https://github.com/EricLengyel/Slug)
+  Patent dedicated to the public domain, March 17, 2026.
+  Reference pixel shader (MIT License) ported from HLSL → GLSL ES 3.0.
+
+  Core idea:
+    • No glyph atlas / SDF texture — rendering straight from Bézier curve data.
+    • Curve texture (RGBA32F): stores quadratic Bézier control points.
+    • Band texture (RG32UI): spatial index — which curves intersect each band.
+    • Fragment shader: shoots H + V rays, accumulates winding number → coverage.
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Slug Algorithm · WebGL · "A"</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; height: 100%; }
+body {
+  background: #111;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  font-family: system-ui, sans-serif;
+  color: #aaa;
+  overflow: hidden;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+           env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+h1 { font-size: clamp(0.6rem, 2vw, 0.85rem); letter-spacing: 0.15em;
+     text-transform: uppercase; opacity: 0.4; margin-bottom: 0.75rem; }
+#canvas { display: block; touch-action: none; }
+#status { margin-top: 0.6rem; font-size: clamp(0.6rem, 2vw, 0.75rem);
+          opacity: 0.45; min-height: 1.2em; text-align: center;
+          padding: 0 1rem; }
+#info   { margin-top: 0.4rem; font-size: clamp(0.55rem, 1.5vw, 0.65rem);
+          opacity: 0.25; max-width: min(520px, 90vw);
+          text-align: center; line-height: 1.7; padding: 0 1rem; }
+</style>
+</head>
+<body>
+<h1>Slug Algorithm · WebGL · "A"</h1>
+<canvas id="canvas"></canvas>
+<div id="status">Initialising…</div>
+<div id="info">
+  GPU rendering from raw Bézier curve data — zero texture atlas, zero SDF.<br>
+  Pixel shader is a GLSL ES 3.0 port of Eric Lengyel's MIT-licensed reference HLSL.
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/opentype.js/1.3.4/opentype.min.js"></script>
+<script>
+'use strict';
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   GLSL shaders
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+
+layout(location=0) in  vec2  a_pos;   // em-space position
+layout(location=1) in  vec4  a_bnd;   // band transform (scaleX,scaleY,offX,offY)
+layout(location=2) in  ivec4 a_gly;   // glyphDataX, glyphDataY, bandMaxX, bandMaxY
+
+uniform mat4 u_mvp;
+
+out      vec2  v_em;
+flat out vec4  v_bnd;
+flat out ivec4 v_gly;
+
+void main() {
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+  v_em  = a_pos;
+  v_bnd = a_bnd;
+  v_gly = a_gly;
+}`;
+
+// Fragment shader: faithful GLSL port of SlugPixelShader.hlsl
+// (MIT License, Copyright 2017 Eric Lengyel)
+const FRAG_SRC = `#version 300 es
+precision highp   float;
+precision highp   int;
+precision highp   usampler2D;
+precision highp   sampler2D;
+
+uniform sampler2D  u_curves;   // RGBA32F  – curve control points
+uniform usampler2D u_bands;    // RG32UI   – band index data
+
+in      vec2  v_em;
+flat in vec4  v_bnd;   // (bandScaleX, bandScaleY, bandOffX, bandOffY)
+flat in ivec4 v_gly;   // (glyphDataX, glyphDataY, bandMaxX, bandMaxY)
+
+out vec4 fragColor;
+
+/* ── Root eligibility code (verbatim from reference shader) ──────────────── */
+uint calcRootCode(float y1, float y2, float y3) {
+  uint i1 = floatBitsToUint(y1) >> 31u;
+  uint i2 = floatBitsToUint(y2) >> 30u;
+  uint i3 = floatBitsToUint(y3) >> 29u;
+  uint shift = (i2 & 2u) | (i1 & ~2u);
+  shift      = (i3 & 4u) | (shift & ~4u);
+  return (0x2E74u >> shift) & 0x0101u;
+}
+
+/* ── Solve quadratic for horizontal ray crossings (y=0) ──────────────────── */
+vec2 solveHoriz(vec4 p12, vec2 p3) {
+  vec2 a = p12.xy - 2.0*p12.zw + p3;
+  vec2 b = p12.xy - p12.zw;
+  float disc = max(b.y*b.y - a.y*p12.y, 0.0);
+  float sq   = sqrt(disc);
+  float ra   = 1.0 / a.y;
+  float rb   = 0.5 / b.y;
+  float t1   = (abs(a.y) < 1.0/65536.0) ? p12.y * rb : (b.y - sq)*ra;
+  float t2   = (abs(a.y) < 1.0/65536.0) ? p12.y * rb : (b.y + sq)*ra;
+  return vec2((a.x*t1 - 2.0*b.x)*t1 + p12.x,
+              (a.x*t2 - 2.0*b.x)*t2 + p12.x);
+}
+
+/* ── Solve quadratic for vertical ray crossings (x=0) ───────────────────── */
+vec2 solveVert(vec4 p12, vec2 p3) {
+  vec2 a = p12.xy - 2.0*p12.zw + p3;
+  vec2 b = p12.xy - p12.zw;
+  float disc = max(b.x*b.x - a.x*p12.x, 0.0);
+  float sq   = sqrt(disc);
+  float ra   = 1.0 / a.x;
+  float rb   = 0.5 / b.x;
+  float t1   = (abs(a.x) < 1.0/65536.0) ? p12.x * rb : (b.x - sq)*ra;
+  float t2   = (abs(a.x) < 1.0/65536.0) ? p12.x * rb : (b.x + sq)*ra;
+  return vec2((a.y*t1 - 2.0*b.y)*t1 + p12.y,
+              (a.y*t2 - 2.0*b.y)*t2 + p12.y);
+}
+
+/* ── Texture address: flatIdx → (x mod 4096, y + x/4096) ────────────────── */
+ivec2 bandAddr(ivec2 base, int offset) {
+  int idx = base.x + offset;
+  return ivec2(idx & 4095, base.y + (idx >> 12));
+}
+
+/* ── Main ────────────────────────────────────────────────────────────────── */
+void main() {
+  vec2 em = v_em;
+
+  vec2 emPerPx = fwidth(em);
+  vec2 pxPerEm = 1.0 / max(emPerPx, vec2(1e-6));
+
+  ivec2 glyphXY  = v_gly.xy;
+  int   bandMaxX = v_gly.z;
+  int   bandMaxY = v_gly.w;
+
+  ivec2 bi = clamp(ivec2(em * v_bnd.xy + v_bnd.zw),
+                   ivec2(0), ivec2(bandMaxX, bandMaxY));
+
+  // ── Horizontal bands ──────────────────────────────────────────────────────
+  float xcov = 0.0, xwgt = 0.0;
+  {
+    uvec2 hdr  = texelFetch(u_bands, ivec2(glyphXY.x + bi.y, glyphXY.y), 0).xy;
+    int   cnt  = int(hdr.x);
+    ivec2 base = bandAddr(glyphXY, int(hdr.y));
+
+    for (int k = 0; k < 128; k++) {
+      if (k >= cnt) break;
+      uvec2 cl  = texelFetch(u_bands, bandAddr(base, k), 0).xy;
+      ivec2 cxy = ivec2(int(cl.x), int(cl.y));
+
+      vec4 t0 = texelFetch(u_curves, cxy,                    0);
+      vec4 t1 = texelFetch(u_curves, ivec2(cxy.x+1, cxy.y), 0);
+
+      vec4 p12 = t0 - vec4(em, em);
+      vec2 p3  = t1.xy - em;
+
+      if (max(max(p12.x, p12.z), p3.x) * pxPerEm.x < -0.5) break;
+
+      uint code = calcRootCode(p12.y, p12.w, p3.y);
+      if (code != 0u) {
+        vec2 r = solveHoriz(p12, p3) * pxPerEm.x;
+        if ((code & 1u) != 0u) {
+          xcov += clamp(r.x + 0.5, 0.0, 1.0);
+          xwgt  = max(xwgt, clamp(1.0 - 2.0*abs(r.x), 0.0, 1.0));
+        }
+        if (code > 1u) {
+          xcov -= clamp(r.y + 0.5, 0.0, 1.0);
+          xwgt  = max(xwgt, clamp(1.0 - 2.0*abs(r.y), 0.0, 1.0));
+        }
+      }
+    }
+  }
+
+  // ── Vertical bands ────────────────────────────────────────────────────────
+  float ycov = 0.0, ywgt = 0.0;
+  {
+    uvec2 hdr  = texelFetch(u_bands, ivec2(glyphXY.x + (bandMaxY+1) + bi.x, glyphXY.y), 0).xy;
+    int   cnt  = int(hdr.x);
+    ivec2 base = bandAddr(glyphXY, int(hdr.y));
+
+    for (int k = 0; k < 128; k++) {
+      if (k >= cnt) break;
+      uvec2 cl  = texelFetch(u_bands, bandAddr(base, k), 0).xy;
+      ivec2 cxy = ivec2(int(cl.x), int(cl.y));
+
+      vec4 t0 = texelFetch(u_curves, cxy,                    0);
+      vec4 t1 = texelFetch(u_curves, ivec2(cxy.x+1, cxy.y), 0);
+
+      vec4 p12 = t0 - vec4(em, em);
+      vec2 p3  = t1.xy - em;
+
+      if (max(max(p12.y, p12.w), p3.y) * pxPerEm.y < -0.5) break;
+
+      uint code = calcRootCode(p12.x, p12.z, p3.x);
+      if (code != 0u) {
+        vec2 r = solveVert(p12, p3) * pxPerEm.y;
+        if ((code & 1u) != 0u) {
+          ycov -= clamp(r.x + 0.5, 0.0, 1.0);
+          ywgt  = max(ywgt, clamp(1.0 - 2.0*abs(r.x), 0.0, 1.0));
+        }
+        if (code > 1u) {
+          ycov += clamp(r.y + 0.5, 0.0, 1.0);
+          ywgt  = max(ywgt, clamp(1.0 - 2.0*abs(r.y), 0.0, 1.0));
+        }
+      }
+    }
+  }
+
+  // ── Combine ──────────────────────────────────────────────────────────────
+  float denom    = max(xwgt + ywgt, 1.0/65536.0);
+  float combined = abs(xcov*xwgt + ycov*ywgt) / denom;
+  float mn       = min(abs(xcov), abs(ycov));
+  float coverage = clamp(max(combined, mn), 0.0, 1.0);
+
+  fragColor = vec4(vec3(1.0), coverage);
+}`;
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   TTF → quadratic Bézier curves
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+function pathToQuads(path, emSize) {
+  const s = 1 / emSize;
+  const out = [];
+  let cx = 0, cy = 0, sx = 0, sy = 0;
+
+  for (const cmd of path.commands) {
+    if (cmd.type === 'M') {
+      cx = cmd.x*s; cy = cmd.y*s;
+      sx = cx;      sy = cy;
+    } else if (cmd.type === 'L') {
+      const x = cmd.x*s, y = cmd.y*s;
+      out.push({ p1:{x:cx,y:cy}, p2:{x:(cx+x)*0.5,y:(cy+y)*0.5}, p3:{x,y} });
+      cx = x; cy = y;
+    } else if (cmd.type === 'Q') {
+      out.push({
+        p1:{x:cx,       y:cy},
+        p2:{x:cmd.x1*s, y:cmd.y1*s},
+        p3:{x:cmd.x*s,  y:cmd.y*s}
+      });
+      cx = cmd.x*s; cy = cmd.y*s;
+    } else if (cmd.type === 'C') {
+      const ax=cx, ay=cy;
+      const bx=cmd.x1*s, by=cmd.y1*s;
+      const ex=cmd.x2*s, ey=cmd.y2*s;
+      const dx=cmd.x*s,  dy=cmd.y*s;
+      const m01x=(ax+bx)/2, m01y=(ay+by)/2;
+      const m12x=(bx+ex)/2, m12y=(by+ey)/2;
+      const m23x=(ex+dx)/2, m23y=(ey+dy)/2;
+      const m012x=(m01x+m12x)/2, m012y=(m01y+m12y)/2;
+      const m123x=(m12x+m23x)/2, m123y=(m12y+m23y)/2;
+      const midx=(m012x+m123x)/2, midy=(m012y+m123y)/2;
+      out.push({ p1:{x:ax,y:ay},     p2:{x:m012x,y:m012y}, p3:{x:midx,y:midy} });
+      out.push({ p1:{x:midx,y:midy}, p2:{x:m123x,y:m123y}, p3:{x:dx,y:dy} });
+      cx = dx; cy = dy;
+    } else if (cmd.type === 'Z') {
+      if (Math.abs(cx-sx) > 1e-6 || Math.abs(cy-sy) > 1e-6) {
+        out.push({ p1:{x:cx,y:cy}, p2:{x:(cx+sx)*0.5,y:(cy+sy)*0.5}, p3:{x:sx,y:sy} });
+      }
+      cx = sx; cy = sy;
+    }
+  }
+  return out;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Build Slug GPU data
+   ═══════════════════════════════════════════════════════════════════════════
+
+   Curve texture (RGBA32F, width = numCurves*2, height = 1):
+     texel[i*2+0] = (p1.x, p1.y, p2.x, p2.y)
+     texel[i*2+1] = (p3.x, p3.y, 0,    0   )
+
+   Band texture (RG32UI, width = 4096, height ≥ 1):
+     Flat layout (address wraps every 4096 texels):
+       [0 .. NHB-1]        → H band headers  {count, listAbsOffset}
+       [NHB .. NHB+NVB-1]  → V band headers
+       [NHB+NVB ..]        → curve-address lists packed sequentially
+
+     listAbsOffset is the absolute flat index where the list starts.
+     The shader resolves flat index → (x, y) with bandAddr().
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const BTEX_W = 4096;
+const NHB    = 16;
+const NVB    = 16;
+
+function buildSlugData(curves, bMin, bMax) {
+  const extX = bMax.x - bMin.x;
+  const extY = bMax.y - bMin.y;
+
+  /* ── Curve texture ──────────────────────────────────────────────────────── */
+  const nCurves = curves.length;
+  const cTexW   = Math.max(nCurves * 2, 2);
+  const cData   = new Float32Array(cTexW * 4);
+
+  for (let i = 0; i < nCurves; i++) {
+    const {p1,p2,p3} = curves[i];
+    const b = i * 8;
+    cData[b+0]=p1.x; cData[b+1]=p1.y; cData[b+2]=p2.x; cData[b+3]=p2.y;
+    cData[b+4]=p3.x; cData[b+5]=p3.y; cData[b+6]=0;    cData[b+7]=0;
+  }
+
+  /* ── Bin curves into bands ──────────────────────────────────────────────── */
+  const hBands = Array.from({length: NHB}, () => []);
+  const vBands = Array.from({length: NVB}, () => []);
+
+  for (let i = 0; i < nCurves; i++) {
+    const {p1,p2,p3} = curves[i];
+    const mnX = Math.min(p1.x,p2.x,p3.x), mxX = Math.max(p1.x,p2.x,p3.x);
+    const mnY = Math.min(p1.y,p2.y,p3.y), mxY = Math.max(p1.y,p2.y,p3.y);
+
+    const byLo = Math.max(0,    Math.floor((mnY - bMin.y) / extY * NHB));
+    const byHi = Math.min(NHB-1, Math.floor((mxY - bMin.y) / extY * NHB));
+    for (let b = byLo; b <= byHi; b++) hBands[b].push({i, maxX: mxX});
+
+    const bxLo = Math.max(0,    Math.floor((mnX - bMin.x) / extX * NVB));
+    const bxHi = Math.min(NVB-1, Math.floor((mxX - bMin.x) / extX * NVB));
+    for (let b = bxLo; b <= bxHi; b++) vBands[b].push({i, maxY: mxY});
+  }
+
+  for (const band of hBands) band.sort((a,b) => b.maxX - a.maxX);
+  for (const band of vBands) band.sort((a,b) => b.maxY - a.maxY);
+
+  /* ── Band texture flat array ────────────────────────────────────────────── */
+  // Start after the header block
+  const HEADER_COUNT = NHB + NVB;
+  const flat = new Array(HEADER_COUNT).fill(null).map(() => ({r:0, g:0}));
+
+  // H band lists
+  for (let b = 0; b < NHB; b++) {
+    const band   = hBands[b];
+    const offset = flat.length;  // absolute flat index
+    flat[b] = {r: band.length, g: offset};
+    for (const {i} of band) flat.push({r: i*2, g: 0});  // curve at texel (i*2, 0)
+  }
+
+  // V band lists
+  for (let b = 0; b < NVB; b++) {
+    const band   = vBands[b];
+    const offset = flat.length;
+    flat[NHB + b] = {r: band.length, g: offset};
+    for (const {i} of band) flat.push({r: i*2, g: 0});
+  }
+
+  const bTexH = Math.ceil(flat.length / BTEX_W);
+  const bData = new Uint32Array(BTEX_W * bTexH * 2);
+  for (let i = 0; i < flat.length; i++) {
+    bData[i*2+0] = flat[i].r;
+    bData[i*2+1] = flat[i].g;
+  }
+
+  // Band scale/offset: em-coord → band index
+  const bandScaleX  = NVB / extX;
+  const bandScaleY  = NHB / extY;
+  const bandOffsetX = -bMin.x * bandScaleX;
+  const bandOffsetY = -bMin.y * bandScaleY;
+
+  return {
+    cData, cTexW, cTexH: 1,
+    bData, bTexW: BTEX_W, bTexH,
+    glyphX: 0, glyphY: 0,
+    bandMaxX: NVB - 1, bandMaxY: NHB - 1,
+    bandScaleX, bandScaleY, bandOffsetX, bandOffsetY
+  };
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   WebGL helpers
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+function compileShader(gl, type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(sh));
+  return sh;
+}
+
+function linkProgram(gl, vsSrc, fsSrc) {
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl, gl.VERTEX_SHADER,   vsSrc));
+  gl.attachShader(prog, compileShader(gl, gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+    throw new Error(gl.getProgramInfoLog(prog));
+  return prog;
+}
+
+// Column-major perspective projection
+function perspectiveMat(fovY, aspect, near) {
+  const f = 1.0 / Math.tan(fovY * 0.5);
+  return new Float32Array([
+    f/aspect, 0,  0,  0,
+    0,        f,  0,  0,
+    0,        0, -1, -1,
+    0,        0, -2*near, 0
+  ]);
+}
+
+// Column-major Y-axis rotation
+function rotateY(angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return new Float32Array([
+     c, 0, -s, 0,
+     0, 1,  0, 0,
+     s, 0,  c, 0,
+     0, 0,  0, 1
+  ]);
+}
+
+// Multiply two column-major 4x4 matrices: out = a * b
+function mat4mul(a, b) {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++)
+    for (let row = 0; row < 4; row++)
+      for (let k = 0; k < 4; k++)
+        out[col*4+row] += a[k*4+row] * b[col*4+k];
+  return out;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Main
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const setStatus = msg => { document.getElementById('status').textContent = msg; };
+
+async function main() {
+  const canvas = document.getElementById('canvas');
+
+  // Size canvas to fill available space (square, fits within viewport)
+  function resizeCanvas() {
+    const size = Math.min(window.innerWidth, window.innerHeight
+                          - (document.getElementById('status').offsetTop + 60));
+    const dpr  = window.devicePixelRatio || 1;
+    canvas.width  = Math.round(size * dpr);
+    canvas.height = Math.round(size * dpr);
+    canvas.style.width  = size + 'px';
+    canvas.style.height = size + 'px';
+  }
+  resizeCanvas();
+
+  const gl = canvas.getContext('webgl2', {alpha: false, antialias: false});
+  if (!gl) { setStatus('WebGL 2 not available.'); return; }
+
+  /* ── Load font ───────────────────────────────────────────────────────────── */
+  setStatus('Loading TTF font…');
+  let curves, bMin, bMax;
+  let font = null;
+
+  // opentype.js supports TTF/OTF/WOFF (NOT woff2).
+  const TTF_URLS = [
+    'https://fonts.gstatic.com/s/inter/v13/UcCO3FwrK3iLTeHuS_fvQtMwCp50KnMw2boKoduKmMEVuLyfAZ9hiA.ttf',
+    'https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Me5WZLCzYlKw.ttf',
+  ];
+  for (const url of TTF_URLS) {
+    try {
+      font = await new Promise((res, rej) =>
+        opentype.load(url, (err, f) => err ? rej(err) : res(f)));
+      if (font) { setStatus(`Font loaded. Extracting "A"…`); break; }
+    } catch { /* try next */ }
+  }
+
+  if (font) {
+    const glyph = font.charToGlyph('A');
+    const path  = glyph.getPath(0, 0, font.unitsPerEm);
+    curves = pathToQuads(path, font.unitsPerEm);
+
+    let mnX=Infinity, mnY=Infinity, mxX=-Infinity, mxY=-Infinity;
+    for (const {p1,p2,p3} of curves)
+      for (const p of [p1,p2,p3]) {
+        if(p.x<mnX)mnX=p.x; if(p.x>mxX)mxX=p.x;
+        if(p.y<mnY)mnY=p.y; if(p.y>mxY)mxY=p.y;
+      }
+    const pad = 0.04;
+    bMin = {x: mnX-pad, y: mnY-pad};
+    bMax = {x: mxX+pad, y: mxY+pad};
+
+  } else {
+    /* ── Built-in "A" ───────────────────────────────────────────────────────
+       Two contours in em-space [0..1]:
+         • Outer shell (counter-clockwise when Y-up)
+         • Inner triangle cutout for the crossbar (clockwise)
+       Defined as degenerate quadratics (p2 = midpoint) = straight lines.    */
+    setStatus('Font unavailable – using built-in "A".');
+    const L = (x1,y1,x2,y2) => ({
+      p1:{x:x1,y:y1}, p2:{x:(x1+x2)/2,y:(y1+y2)/2}, p3:{x:x2,y:y2}
+    });
+    curves = [
+      // Outer contour (CCW)
+      L(0.12, 0.05,  0.50, 0.92),   // left leg up to apex
+      L(0.50, 0.92,  0.88, 0.05),   // apex to right leg
+      L(0.88, 0.05,  0.73, 0.05),   // bottom right
+      L(0.73, 0.05,  0.62, 0.38),   // inner right up to crossbar
+      L(0.62, 0.38,  0.38, 0.38),   // crossbar (right→left)
+      L(0.38, 0.38,  0.27, 0.05),   // inner left down
+      L(0.27, 0.05,  0.12, 0.05),   // bottom left
+      // Inner cutout (CW = subtracts)
+      L(0.38, 0.45,  0.62, 0.45),
+      L(0.62, 0.45,  0.50, 0.80),
+      L(0.50, 0.80,  0.38, 0.45),
+    ];
+    bMin = {x: 0.07, y: 0.00};
+    bMax = {x: 0.93, y: 0.97};
+  }
+
+  setStatus(`${curves.length} quadratic Béziers — building GPU data…`);
+  const slug = buildSlugData(curves, bMin, bMax);
+
+  /* ── Shaders ─────────────────────────────────────────────────────────────── */
+  let prog;
+  try { prog = linkProgram(gl, VERT_SRC, FRAG_SRC); }
+  catch (e) { setStatus('Shader: ' + e.message); console.error(e); return; }
+
+  /* ── Curve texture (RGBA32F) ─────────────────────────────────────────────── */
+  const curveTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, curveTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F,
+                slug.cTexW, 1, 0, gl.RGBA, gl.FLOAT, slug.cData);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+  /* ── Band texture (RG32UI) ───────────────────────────────────────────────── */
+  const bandTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, bandTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32UI,
+                BTEX_W, slug.bTexH, 0, gl.RG_INTEGER, gl.UNSIGNED_INT, slug.bData);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+  /* ── Quad geometry ───────────────────────────────────────────────────────── */
+  const {glyphX,glyphY,bandMaxX,bandMaxY,
+         bandScaleX,bandScaleY,bandOffsetX,bandOffsetY} = slug;
+
+  // Expand the quad slightly beyond glyph bounds (static ~2px dilation)
+  const extX = bMax.x - bMin.x, extY = bMax.y - bMin.y;
+  const pxEmX = extX / canvas.width,  pxEmY = extY / canvas.height;
+  const qMin  = {x: bMin.x - 2*pxEmX, y: bMin.y - 2*pxEmY};
+  const qMax  = {x: bMax.x + 2*pxEmX, y: bMax.y + 2*pxEmY};
+
+  const bnd = [bandScaleX, bandScaleY, bandOffsetX, bandOffsetY];
+  const gly = [glyphX, glyphY, bandMaxX, bandMaxY];
+
+  // 4 vertices × (2 pos + 4 bnd) floats
+  const floatData = new Float32Array(4 * 6);
+  const intData   = new Int32Array(4 * 4);
+  const corners   = [[qMin.x,qMin.y],[qMax.x,qMin.y],[qMin.x,qMax.y],[qMax.x,qMax.y]];
+  for (let i = 0; i < 4; i++) {
+    floatData.set([corners[i][0], corners[i][1], ...bnd], i*6);
+    intData.set(gly, i*4);
+  }
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const vboF = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vboF);
+  gl.bufferData(gl.ARRAY_BUFFER, floatData, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 24, 0);   // a_pos
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 24, 8);   // a_bnd
+
+  const vboI = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vboI);
+  gl.bufferData(gl.ARRAY_BUFFER, intData, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribIPointer(2, 4, gl.INT, 16, 0);           // a_gly
+
+  const ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,
+    new Uint16Array([0,1,2, 2,1,3]), gl.STATIC_DRAW);
+
+  gl.bindVertexArray(null);
+
+  /* ── Static uniforms (textures, set once) ────────────────────────────────── */
+  gl.useProgram(prog);
+  gl.uniform1i(gl.getUniformLocation(prog,'u_curves'), 0);
+  gl.uniform1i(gl.getUniformLocation(prog,'u_bands'),  1);
+  const locMVP = gl.getUniformLocation(prog,'u_mvp');
+
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, curveTex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bandTex);
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  /* ── Animation loop ──────────────────────────────────────────────────────── */
+  // The glyph quad lives in em-space. We centre it at the origin, spin it
+  // around the Y axis with a perspective camera, then the Slug fragment shader
+  // reads v_em (interpolated em-space coords) exactly as before.
+
+  const cx = (bMin.x + bMax.x) * 0.5;   // em-space centroid
+  const cy = (bMin.y + bMax.y) * 0.5;
+
+  // Matrix chain (applied right-to-left to each vertex):
+  //   1. Translate glyph centroid to world origin (XY), keep Z=0
+  //   2. Flip Y (opentype.js has Y-down; we want Y-up)
+  //   3. Rotate around world Y axis  ← this makes it spin in place
+  //   4. Translate back along -Z so the camera can see it
+  //   5. Perspective projection
+  function translationMat(tx, ty, tz) {
+    return new Float32Array([
+      1,0,0,0,
+      0,1,0,0,
+      0,0,1,0,
+      tx,ty,tz,1
+    ]);
+  }
+
+  function modelMat(angle) {
+    // Step 1: centre glyph at origin
+    const Tc  = translationMat(-cx, -cy, 0);
+    // Step 2: flip Y so opentype.js screen-space coords appear right-side-up
+    const Yfl = new Float32Array([
+      1, 0, 0, 0,
+      0,-1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1
+    ]);
+    // Step 3: rotate around Y
+    const R   = rotateY(angle);
+    // Step 4: push back along Z for the camera
+    const Tz  = translationMat(0, 0, -camZ);
+
+    // Combine: Tz * R * Yfl * Tc  (column-major, applied right-to-left)
+    return mat4mul(Tz, mat4mul(R, mat4mul(Yfl, Tc)));
+  }
+
+  setStatus(font
+    ? `"A" spinning · ${curves.length} quadratic Béziers from ${font.names.fullName?.en ?? 'font'} · Slug MIT License, Eric Lengyel`
+    : `"A" spinning · built-in curves · Slug MIT License, Eric Lengyel`);
+
+  const camZ = (extX + extY) * 1.4;
+
+  // Handle resize: update canvas size and WebGL viewport
+  window.addEventListener('resize', () => {
+    resizeCanvas();
+  });
+
+  let startTime = null;
+  function frame(ts) {
+    if (!startTime) startTime = ts;
+    const t     = (ts - startTime) / 1000;
+    const angle = t * Math.PI * 0.5;               // 0.25 rev/sec
+
+    // Recompute projection each frame in case of resize
+    const aspect = canvas.width / canvas.height;
+    const proj   = perspectiveMat(Math.PI / 3, aspect, 0.01);
+    const mvp    = mat4mul(proj, modelMat(angle));
+    gl.uniformMatrix4fv(locMVP, false, mvp);
+
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.067, 0.067, 0.067, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindVertexArray(vao);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+    gl.bindVertexArray(null);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+main().catch(e => { setStatus('Fatal: ' + e.message); console.error(e); });
+</script>
+</body>
+</html>
